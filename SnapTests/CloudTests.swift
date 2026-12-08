@@ -691,6 +691,98 @@ final class CloudTests: XCTestCase {
     }
 
     @MainActor
+    func testWarmUploadSkipsRedundantChecksAndRecoversWhenCachedFolderDeleted() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try UploadStore(root: root)
+        try store.setFolder(FolderRecord(id: "folder-id", confirmed: true), account: "A")
+        let png = Data([1, 2, 3, 4])
+        var requests: [(String, String)] = []
+        var folderDeleted = false
+        let client = DriveClient(token: { _ in "token" }, transport: { request in
+            let path = request.url!.path
+            requests.append((request.httpMethod ?? "GET", path))
+            if path.hasSuffix("/generateIds") { return self.response(request, 200, "{\"ids\":[\"img-1\"]}") }
+            if path == "/upload/drive/v3/files" {
+                if folderDeleted { return self.response(request, 404) }
+                return self.response(request, 200, headers: ["Location": "https://www.googleapis.com/upload-session"])
+            }
+            if path == "/upload-session" { return self.response(request, 200, "{\"id\":\"img-1\"}") }
+            if path.hasSuffix("/permissions") { return self.response(request, 200) }
+            if path == "/drive/v3/files/folder-id" { return self.response(request, 404) }
+            return self.response(request, 200, "{\"id\":\"img-1\",\"webViewLink\":\"https://drive.google.com/file/d/img-1/view\",\"permissions\":[{\"type\":\"anyone\",\"role\":\"reader\",\"allowFileDiscovery\":false}]}")
+        })
+        let uploads = UploadCoordinator(drive: client, accountID: { "A" }, store: store,
+                                        readClipboardVersion: { 1 }, writeLink: { _ in })
+        let job = try await uploads.stage(png)
+        uploads.begin(job, png: png)
+        await settle(uploads)
+        XCTAssertNil(uploads.pending)
+        XCTAssertNotNil(uploads.latestLink)
+        // Warm upload should skip GET /files/{id} before upload, GET /files/{folder}, and pre-share GET.
+        XCTAssertEqual(requests.count, 5)
+        XCTAssertEqual(requests.map(\.1), [
+            "/drive/v3/files/generateIds",
+            "/upload/drive/v3/files",
+            "/upload-session",
+            "/drive/v3/files/img-1/permissions",
+            "/drive/v3/files/img-1"
+        ])
+
+        // If the cached folder was deleted in Drive, 404 on upload verifies the folder and flags replacement.
+        folderDeleted = true
+        let second = try await uploads.stage(png)
+        uploads.begin(second, png: png)
+        await settle(uploads)
+        XCTAssertTrue(uploads.needsReplacementFolder)
+        XCTAssertNotNil(uploads.pending)
+    }
+
+    @MainActor
+    func testHistoryThumbnailsAvoidMetadataRefetchUnlessExpired() async throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8,
+                                             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(CGColor(red: 0, green: 1, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        let thumbPNG = try ScreenshotExporter.png(image: XCTUnwrap(context.makeImage()))
+        var metadataFetches: [String] = []
+        let client = DriveClient(token: { _ in "token" }, transport: { request in
+            let path = request.url!.path
+            if path == "/drive/v3/files" {
+                return self.response(request, 200, """
+                {"files":[
+                    {"id":"fresh","thumbnailLink":"https://lh3.googleusercontent.com/fresh","permissions":[{"type":"anyone","role":"reader","allowFileDiscovery":false}]},
+                    {"id":"expired","thumbnailLink":"https://lh3.googleusercontent.com/old","permissions":[{"type":"anyone","role":"reader","allowFileDiscovery":false}]}
+                ]}
+                """)
+            }
+            metadataFetches.append(path)
+            return self.response(request, 200, """
+            {"id":"expired","thumbnailLink":"https://lh3.googleusercontent.com/refreshed","permissions":[{"type":"anyone","role":"reader","allowFileDiscovery":false}]}
+            """)
+        })
+        let history = ScreenshotHistoryController(drive: client, accountID: { "A" }, thumbnailTransport: { request in
+            if request.url?.path == "/old" {
+                return (Data(), HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: nil)!)
+            }
+            return (thumbPNG, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        history.refresh()
+        while history.isLoading { await Task.yield() }
+        history.requestThumbnail("fresh")
+        history.requestThumbnail("expired")
+        let deadline = Date().addingTimeInterval(3)
+        while (history.thumbnails["fresh"] == nil || history.thumbnails["expired"] == nil) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(history.thumbnails["fresh"])
+        XCTAssertNotNil(history.thumbnails["expired"])
+        // Only the expired thumbnail should trigger a fallback metadata fetch.
+        XCTAssertEqual(metadataFetches, ["/drive/v3/files/expired"])
+    }
+
+    @MainActor
     private func settle(_ uploads: UploadCoordinator) async {
         let limit = Date().addingTimeInterval(3)
         while uploads.isWorking && Date() < limit { await Task.yield() }

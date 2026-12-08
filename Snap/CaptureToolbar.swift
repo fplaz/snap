@@ -45,6 +45,15 @@ final class CaptureToolbar: NSView {
     private weak var hoveredControl: NSControl?
     private var tooltipTask: Task<Void, Never>?
     private let hoverHint = ToolbarHoverHint()
+    private var lastContextualTool: AnnotationTool?
+
+    private static var symbolCache: [String: NSImage] = [:]
+    private static var toolIconCache: [String: NSImage] = [:]
+    private static var lineIconCache: [CGFloat: NSImage] = [:]
+    private static var shapeIconCache: [String: NSImage] = [:]
+    private static var textIconCache: [CGFloat: NSImage] = [:]
+    private static var swatchCache: [AnnotationColor: NSImage] = [:]
+    private static var stampSizeIconCache: [CGFloat: NSImage] = [:]
 
     override var isHidden: Bool {
         didSet { if isHidden { hideHoverHint() } }
@@ -62,7 +71,7 @@ final class CaptureToolbar: NSView {
               x: 30, label: "Drawing tool", action: #selector(toolChanged))
         tool.selectItem(at: AnnotationTool.allCases.firstIndex(of: .rectangle)!)
         popup(color, labels: AnnotationColor.allCases.map { $0.rawValue.capitalized },
-              images: AnnotationColor.allCases.map { swatch($0.nsColor) },
+              images: AnnotationColor.allCases.map { swatch($0) },
               x: 78, label: "Annotation color", action: #selector(styleChanged))
         popup(width, labels: ["Thin", "Medium", "Thick"], images: [2, 4, 8].map { lineIcon($0) },
               x: 126, label: "Line width", action: #selector(styleChanged))
@@ -301,11 +310,12 @@ final class CaptureToolbar: NSView {
                                       max(limit.minX, limit.maxX - frame.width)),
                                y: min(max(limit.minY, originalOrigin.y + current.y - start.y),
                                       max(limit.minY, limit.maxY - frame.height)))
-        window?.invalidateCursorRects(for: superview)
     }
 
     override func mouseUp(with event: NSEvent) {
+        let wasDragging = dragOrigin != nil
         dragOrigin = nil
+        if wasDragging, let superview { window?.invalidateCursorRects(for: superview) }
         NSCursor.openHand.set()
     }
 
@@ -368,8 +378,11 @@ final class CaptureToolbar: NSView {
     }
 
     private func symbol(_ name: String) -> NSImage? {
-        NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 16, weight: .regular))
+        if let cached = Self.symbolCache[name] { return cached }
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)) else { return nil }
+        Self.symbolCache[name] = image
+        return image
     }
 
     private func editorIcon(_ source: NSImage) -> NSImage {
@@ -387,6 +400,7 @@ final class CaptureToolbar: NSView {
     }
 
     private func toolIcon(_ name: String) -> NSImage? {
+        if let cached = Self.toolIconCache[name] { return cached }
         guard let symbol = symbol(name) else { return nil }
         let size = CGSize(width: 24, height: 28)
         let image = NSImage(size: size)
@@ -409,10 +423,12 @@ final class CaptureToolbar: NSView {
             image.addRepresentation(bitmap)
         }
         image.isTemplate = true
+        Self.toolIconCache[name] = image
         return image
     }
 
     private func lineIcon(_ thickness: CGFloat) -> NSImage {
+        if let cached = Self.lineIconCache[thickness] { return cached }
         let image = NSImage(size: CGSize(width: 24, height: 28), flipped: false) { _ in
             NSColor.white.setStroke()
             let path = NSBezierPath(); path.lineWidth = thickness; path.lineCapStyle = .round
@@ -420,10 +436,13 @@ final class CaptureToolbar: NSView {
             return true
         }
         image.isTemplate = true
+        Self.lineIconCache[thickness] = image
         return image
     }
 
     private func shapeIcon(_ tool: AnnotationTool, thickness: CGFloat) -> NSImage {
+        let key = "\(tool.rawValue)-\(thickness)"
+        if let cached = Self.shapeIconCache[key] { return cached }
         let image = NSImage(size: CGSize(width: 24, height: 28), flipped: false) { _ in
             let rect = CGRect(x: 5, y: 7, width: 14, height: 14)
             let path = tool == .ellipse ? NSBezierPath(ovalIn: rect) : NSBezierPath(rect: rect)
@@ -435,10 +454,12 @@ final class CaptureToolbar: NSView {
             return true
         }
         image.isTemplate = true
+        Self.shapeIconCache[key] = image
         return image
     }
 
     private func textIcon(_ size: CGFloat) -> NSImage {
+        if let cached = Self.textIconCache[size] { return cached }
         let image = NSImage(size: CGSize(width: 24, height: 28), flipped: false) { rect in
             let text = "A" as NSString
             let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: size, weight: .medium),
@@ -449,19 +470,25 @@ final class CaptureToolbar: NSView {
             return true
         }
         image.isTemplate = true
+        Self.textIconCache[size] = image
         return image
     }
 
-    private func swatch(_ color: NSColor) -> NSImage {
-        NSImage(size: CGSize(width: 24, height: 28), flipped: false) { _ in
+    private func swatch(_ annotationColor: AnnotationColor) -> NSImage {
+        if let cached = Self.swatchCache[annotationColor] { return cached }
+        let color = annotationColor.nsColor
+        let image = NSImage(size: CGSize(width: 24, height: 28), flipped: false) { _ in
             let circle = NSBezierPath(ovalIn: CGRect(x: 5, y: 7, width: 14, height: 14))
             color.setFill(); circle.fill()
             NSColor.white.withAlphaComponent(0.4).setStroke(); circle.lineWidth = 1; circle.stroke()
             return true
         }
+        Self.swatchCache[annotationColor] = image
+        return image
     }
 
     private func stampSizeIcon(_ diameter: CGFloat) -> NSImage {
+        if let cached = Self.stampSizeIconCache[diameter] { return cached }
         let image = NSImage(size: CGSize(width: 24, height: 28), flipped: false) { _ in
             NSColor.white.setFill()
             NSBezierPath(ovalIn: CGRect(x: (24 - diameter) / 2, y: (28 - diameter) / 2,
@@ -469,6 +496,7 @@ final class CaptureToolbar: NSView {
             return true
         }
         image.isTemplate = true
+        Self.stampSizeIconCache[diameter] = image
         return image
     }
 
@@ -485,6 +513,8 @@ final class CaptureToolbar: NSView {
         tool.toolTip = "Tool"
     }
     func setContextualTool(_ selected: AnnotationTool) {
+        guard selected != lastContextualTool else { return }
+        lastContextualTool = selected
         let isShape = selected == .rectangle || selected == .ellipse
         width.isHidden = isShape || selected == .text || selected == .blur || selected == .numberStamp
         stampSize.isHidden = selected != .numberStamp

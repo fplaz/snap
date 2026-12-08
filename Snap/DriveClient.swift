@@ -128,8 +128,8 @@ final class DriveClient {
             && file.md5Checksum == Insecure.MD5.hash(data: png).map { String(format: "%02x", $0) }.joined()
     }
 
-    func share(_ id: String, account: String) async throws -> DriveFile {
-        if let existing = try await file(id, account: account), existing.isPublic { return existing }
+    func share(_ id: String, knownUnshared: Bool = false, account: String) async throws -> DriveFile {
+        if !knownUnshared, let existing = try await file(id, account: account), existing.isPublic { return existing }
         let permission = DrivePermission(type: "anyone", role: "reader", allowFileDiscovery: false)
         _ = try await request(url("drive/v3/files/" + id + "/permissions"), account: account, method: "POST",
                               body: try JSONEncoder().encode(permission), headers: ["Content-Type": "application/json"])

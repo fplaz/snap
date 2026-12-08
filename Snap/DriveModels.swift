@@ -1,4 +1,28 @@
 import Foundation
+import os
+
+private enum DriveDateParser {
+    private struct Formatters: @unchecked Sendable {
+        let fractional: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter
+        }()
+        let whole: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime]
+            return formatter
+        }()
+    }
+
+    private static let lock = OSAllocatedUnfairLock(initialState: Formatters())
+
+    static func parse(_ string: String) -> Date? {
+        lock.withLock { formatters in
+            formatters.fractional.date(from: string) ?? formatters.whole.date(from: string)
+        }
+    }
+}
 
 struct DriveFile: Codable, Identifiable, Equatable {
     let id: String
@@ -15,11 +39,7 @@ struct DriveFile: Codable, Identifiable, Equatable {
 
     var createdDate: Date? {
         guard let createdTime else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: createdTime) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: createdTime)
+        return DriveDateParser.parse(createdTime)
     }
 
     var isPublic: Bool {

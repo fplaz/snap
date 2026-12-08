@@ -1,14 +1,71 @@
 import AppKit
 
+private final class BlurredRegionBox: NSObject {
+    let region: AnnotationRenderer.BlurredRegion
+    init(_ region: AnnotationRenderer.BlurredRegion) { self.region = region }
+}
+
+private final class OverlayCanvasView: NSView {
+    weak var owner: CaptureOverlayView?
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        owner?.drawOverlay(in: context, dirtyRect: dirtyRect)
+    }
+}
+
 @MainActor
 final class CaptureOverlayView: NSView, NSTextViewDelegate {
+    private static let noLayerActions: [String: CAAction] = [
+        "bounds": NSNull(), "position": NSNull(), "frame": NSNull(), "hidden": NSNull(), "contentsRect": NSNull()
+    ]
+    private static let dimColor = NSColor.black.withAlphaComponent(0.48).cgColor
+    private static let promptAttributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 14, weight: .medium),
+        .foregroundColor: NSColor.white
+    ]
+    private static let promptText = "Drag to capture · Esc to cancel" as NSString
+    private static let promptTextSize = promptText.size(withAttributes: promptAttributes)
+
     private let snapshot: DisplaySnapshot
-    private let screenshot: NSImage
-    private let blurredScreenshots = NSCache<NSNumber, NSImage>()
+    private lazy var screenshot = NSImage(cgImage: snapshot.image, size: snapshot.logicalSize)
+    private let blurredRegions = NSCache<NSNumber, BlurredRegionBox>()
+    private let dimLayers: [CALayer] = (0..<4).map { _ in
+        let layer = CALayer()
+        layer.backgroundColor = CaptureOverlayView.dimColor
+        layer.actions = CaptureOverlayView.noLayerActions
+        return layer
+    }
+    private let overlayCanvas = OverlayCanvasView()
     private var dragOrigin: CGPoint?
     private(set) var selection: CGRect?
     private var tracking: NSTrackingArea?
-    let toolbar = CaptureToolbar()
+    private var _toolbar: CaptureToolbar?
+    private var uploadAvailability: (available: Bool, hint: String) = (false, "Sign in from the Snap menu to upload")
+    var toolbar: CaptureToolbar {
+        if let existing = _toolbar { return existing }
+        let created = CaptureToolbar()
+        created.isHidden = true
+        created.onTool = { [weak self] tool in self?.changeTool(tool) }
+        created.setTool(tool)
+        created.setStyle(style)
+        created.setUploadAvailability(uploadAvailability.available, hint: uploadAvailability.hint)
+        created.setExporting(isExporting)
+        created.updateHistory(canUndo: document.canUndo, canRedo: document.canRedo)
+        created.onStyle = { [weak self] style in self?.changeStyle(style) }
+        created.onUndo = { [weak self] in self?.undoAnnotation() }
+        created.onRedo = { [weak self] in self?.redoAnnotation() }
+        created.onCopy = { [weak self] in self?.onCopy?() }
+        created.onUpload = { [weak self] in self?.onUpload?() }
+        created.onSave = { [weak self] in self?.onSave?() }
+        created.onCancel = { [weak self] in self?.onCancel?() }
+        created.onStartOver = { [weak self] in self?.onStartOver?() }
+        created.onPopOut = { [weak self] in self?.onPopOut?() }
+        if !isInEditor { addSubview(created) }
+        _toolbar = created
+        return created
+    }
     let document: AnnotationDocument
     private let settings: AnnotationSettings?
     private var tool: AnnotationTool = .rectangle
@@ -44,7 +101,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     var isExporting = false {
         didSet {
             if isExporting { restoreTemporaryTool() }
-            toolbar.setExporting(isExporting)
+            _toolbar?.setExporting(isExporting)
         }
     }
 
@@ -55,29 +112,98 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         let initial = settings?.beginCapture() ?? AnnotationDefaults()
         tool = initial.tool
         style = initial.style
-        blurredScreenshots.countLimit = 3
-        screenshot = NSImage(cgImage: snapshot.image, size: snapshot.logicalSize)
+        blurredRegions.countLimit = 6
         super.init(frame: CGRect(origin: .zero, size: snapshot.logicalSize))
-        toolbar.isHidden = true
-        addSubview(toolbar)
-        toolbar.onTool = { [weak self] tool in
-            self?.changeTool(tool)
-        }
-        toolbar.setTool(tool)
-        toolbar.setStyle(style)
-        toolbar.onStyle = { [weak self] style in self?.changeStyle(style) }
-        toolbar.onUndo = { [weak self] in self?.undoAnnotation() }
-        toolbar.onRedo = { [weak self] in self?.redoAnnotation() }
-        toolbar.onCopy = { [weak self] in self?.onCopy?() }
-        toolbar.onUpload = { [weak self] in self?.onUpload?() }
-        toolbar.onSave = { [weak self] in self?.onSave?() }
-        toolbar.onCancel = { [weak self] in self?.onCancel?() }
-        toolbar.onStartOver = { [weak self] in self?.onStartOver?() }
-        toolbar.onPopOut = { [weak self] in self?.onPopOut?() }
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        overlayCanvas.frame = bounds
+        overlayCanvas.owner = self
+        addSubview(overlayCanvas)
+        updateBackdropLayer()
+        updateDimLayers()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     override var acceptsFirstResponder: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        updateBackdropLayer()
+    }
+
+    private func updateBackdropLayer() {
+        guard let layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.contents = snapshot.image
+        layer.contentsGravity = .resize
+        if isInEditor, let selection, snapshot.logicalSize.width > 0, snapshot.logicalSize.height > 0 {
+            let w = snapshot.logicalSize.width
+            let h = snapshot.logicalSize.height
+            layer.contentsRect = CGRect(
+                x: selection.minX / w,
+                y: (h - selection.maxY) / h,
+                width: selection.width / w,
+                height: selection.height / h
+            )
+            layer.masksToBounds = true
+        } else {
+            layer.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+            layer.masksToBounds = false
+        }
+        for dim in dimLayers where dim.superlayer == nil {
+            layer.insertSublayer(dim, at: 0)
+        }
+        CATransaction.commit()
+    }
+
+    private func updateDimLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if isInEditor {
+            for dim in dimLayers { dim.isHidden = true }
+        } else if let selection, selection.width > 0, selection.height > 0 {
+            let w = snapshot.logicalSize.width
+            let h = snapshot.logicalSize.height
+            let rects = [
+                CGRect(x: 0, y: selection.maxY, width: w, height: max(0, h - selection.maxY)),
+                CGRect(x: 0, y: 0, width: w, height: max(0, selection.minY)),
+                CGRect(x: 0, y: selection.minY, width: max(0, selection.minX), height: selection.height),
+                CGRect(x: selection.maxX, y: selection.minY, width: max(0, w - selection.maxX), height: selection.height)
+            ]
+            for (dim, rect) in zip(dimLayers, rects) {
+                dim.isHidden = rect.width <= 0 || rect.height <= 0
+                if !dim.isHidden { dim.frame = rect }
+            }
+        } else {
+            dimLayers[0].frame = CGRect(origin: .zero, size: snapshot.logicalSize)
+            dimLayers[0].isHidden = false
+            for dim in dimLayers.dropFirst() { dim.isHidden = true }
+        }
+        CATransaction.commit()
+    }
+
+    func setUploadAvailability(_ available: Bool, hint: String) {
+        uploadAvailability = (available, hint)
+        _toolbar?.setUploadAvailability(available, hint: hint)
+    }
+
+    private func redrawOverlay(_ rect: CGRect? = nil) {
+        if let rect {
+            if !rect.isNull && !rect.isEmpty {
+                overlayCanvas.setNeedsDisplay(rect)
+            }
+        } else {
+            overlayCanvas.needsDisplay = true
+        }
+    }
+
+    private func promptPillRect() -> CGRect {
+        let size = Self.promptTextSize
+        let frame = CGRect(x: (bounds.width - size.width) / 2, y: bounds.height - 76,
+                           width: size.width, height: size.height)
+        return frame.insetBy(dx: -16, dy: -10)
+    }
 
     // Each display has its own window; the first drag must also select in a non-key overlay.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -107,7 +233,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
                               cursor: areaResize == nil ? .openHand : .closedHand)
             }
         }
-        if !toolbar.isHidden, !isInEditor {
+        if let toolbar = _toolbar, !toolbar.isHidden, !isInEditor {
             addCursorRect(toolbar.frame, cursor: .arrow)
             addCursorRect(CGRect(x: toolbar.frame.minX, y: toolbar.frame.minY,
                                  width: 28, height: toolbar.frame.height), cursor: .openHand)
@@ -118,7 +244,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         if areaDrag != nil { NSCursor.closedHand.set(); return }
         if areaResize != nil { NSCursor.closedHand.set(); return }
         let point = convert(event.locationInWindow, from: nil)
-        if !isInEditor, !toolbar.isHidden, toolbar.frame.contains(point) {
+        if !isInEditor, let toolbar = _toolbar, !toolbar.isHidden, toolbar.frame.contains(point) {
             if point.x < toolbar.frame.minX + 28 { NSCursor.openHand.set() }
             else { NSCursor.arrow.set() }
         }
@@ -138,7 +264,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     private func isSelectionBorder(_ point: CGPoint) -> Bool {
         guard !isInEditor, let selection, dragOrigin == nil, !isExporting else { return false }
-        if !toolbar.isHidden, toolbar.frame.contains(point) { return false }
+        if let toolbar = _toolbar, !toolbar.isHidden, toolbar.frame.contains(point) { return false }
         return (selection.insetBy(dx: -borderHitWidth, dy: -borderHitWidth).contains(point)
                 && !selection.insetBy(dx: borderHitWidth, dy: borderHitWidth).contains(point))
     }
@@ -146,88 +272,111 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     override func mouseMoved(with event: NSEvent) { cursorUpdate(with: event) }
     override func mouseEntered(with event: NSEvent) { cursorUpdate(with: event) }
 
+    // Direct offscreen draw fallback (on screen, updateLayer + dimLayers + overlayCanvas render via GPU).
     override func draw(_ dirtyRect: NSRect) {
-        NSGraphicsContext.saveGraphicsState()
-        defer { NSGraphicsContext.restoreGraphicsState() }
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
         if isInEditor {
             // A normal NSView can draw beyond its bounds. The editor must never
             // expose the frozen display outside the selected screenshot.
-            NSBezierPath(rect: bounds).addClip()
+            context.clip(to: bounds)
             screenshot.draw(in: bounds, from: bounds, operation: .sourceOver, fraction: 1)
         } else {
-            screenshot.draw(in: CGRect(origin: .zero, size: snapshot.logicalSize))
-        }
-        let mask = NSBezierPath(rect: bounds)
-        if let selection, selection.width > 0, selection.height > 0 {
-            mask.appendRect(selection)
-        }
-        mask.windingRule = .evenOdd
-        NSColor.black.withAlphaComponent(0.48).setFill()
-        mask.fill()
-        if let selection, selection.width > 0, selection.height > 0 {
-            NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: selection).addClip()
-            let transform = AffineTransform(translationByX: contentOrigin.x, byY: contentOrigin.y)
-            (transform as NSAffineTransform).concat()
-            var annotations = document.annotations.filter { $0.id != editingText?.id && $0.id != draft?.id }
-            if let draft { annotations.append(draft) }
-            AnnotationRenderer.draw(annotations, in: CGRect(x: -annotationOffset.x, y: -annotationOffset.y,
-                                                            width: selection.width, height: selection.height),
-                                    blurredScreenshot: { [self] radius in
-                                        let key = NSNumber(value: Double(radius))
-                                        if let cached = blurredScreenshots.object(forKey: key) { return cached }
-                                        guard let image = try? AnnotationRenderer.blurredScreenshot(
-                                            snapshot.image, logicalSize: snapshot.logicalSize, radius: radius) else { return nil }
-                                        blurredScreenshots.setObject(image, forKey: key)
-                                        return image
-                                    },
-                                    screenshotRect: CGRect(x: -contentOrigin.x, y: -contentOrigin.y,
-                                                           width: snapshot.logicalSize.width, height: snapshot.logicalSize.height))
-            if let selected = annotations.first(where: { $0.id == selectedID }) {
-                NSColor.systemBlue.setStroke()
-                let outline = NSBezierPath(rect: selected.bounds.insetBy(dx: -4, dy: -4))
-                outline.lineWidth = 1
-                outline.stroke()
+            let drawRect = dirtyRect.intersection(CGRect(origin: .zero, size: snapshot.logicalSize))
+            if !drawRect.isNull && !drawRect.isEmpty {
+                screenshot.draw(in: drawRect, from: drawRect, operation: .copy, fraction: 1)
             }
-            NSGraphicsContext.restoreGraphicsState()
+            let mask = NSBezierPath(rect: bounds)
+            if let selection, selection.width > 0, selection.height > 0 {
+                mask.appendRect(selection)
+            }
+            mask.windingRule = .evenOdd
+            NSColor.black.withAlphaComponent(0.48).setFill()
+            mask.fill()
+        }
+        drawOverlay(in: context, dirtyRect: dirtyRect)
+    }
+
+    fileprivate func drawOverlay(in context: CGContext, dirtyRect: NSRect) {
+        context.saveGState()
+        defer { context.restoreGState() }
+        if let selection, selection.width > 0, selection.height > 0 {
+            let hasAnnotations = !document.annotations.isEmpty || draft != nil
+            if hasAnnotations {
+                context.saveGState()
+                context.clip(to: selection)
+                context.translateBy(x: contentOrigin.x, y: contentOrigin.y)
+                var annotations = document.annotations.filter { $0.id != editingText?.id && $0.id != draft?.id }
+                if let draft { annotations.append(draft) }
+                let displayBounds = CGRect(origin: .zero, size: snapshot.logicalSize)
+                let visibleSelection = selection.intersection(displayBounds)
+                AnnotationRenderer.draw(
+                    annotations,
+                    in: CGRect(x: -annotationOffset.x, y: -annotationOffset.y,
+                               width: selection.width, height: selection.height),
+                    context: context,
+                    blurredRegion: { [self] radius, displayRect in
+                        let key = NSNumber(value: Double(radius))
+                        let needed = displayRect.intersection(visibleSelection)
+                        guard !needed.isNull, needed.width > 0, needed.height > 0 else { return nil }
+                        if let cached = blurredRegions.object(forKey: key)?.region,
+                           cached.logicalRect.contains(needed) {
+                            return cached
+                        }
+                        let target = visibleSelection.isEmpty ? needed : visibleSelection
+                        guard let region = try? AnnotationRenderer.blurredRegion(
+                            snapshot.image, logicalSize: snapshot.logicalSize,
+                            region: target, radius: radius) else { return nil }
+                        blurredRegions.setObject(BlurredRegionBox(region), forKey: key)
+                        return region
+                    },
+                    screenshotOrigin: CGPoint(x: -contentOrigin.x, y: -contentOrigin.y)
+                )
+                if let selected = annotations.first(where: { $0.id == selectedID }) {
+                    context.setStrokeColor(NSColor.systemBlue.cgColor)
+                    context.setLineWidth(1)
+                    context.stroke(selected.bounds.insetBy(dx: -4, dy: -4))
+                }
+                context.restoreGState()
+            }
             guard !isInEditor else { return }
-            NSColor.white.withAlphaComponent(0.95).setStroke()
-            let border = NSBezierPath(rect: selection)
-            border.lineWidth = 1
-            border.stroke()
+            context.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+            context.setLineWidth(1)
+            context.stroke(selection)
             if dragOrigin == nil {
-                NSColor.black.setStroke()
+                context.setStrokeColor(CGColor(gray: 0, alpha: 1))
+                context.setLineWidth(2.5)
+                let handleRect = selection.insetBy(dx: 1.5, dy: 1.5)
+                context.beginPath()
                 for handle in SelectionGeometry.ResizeHandle.allCases {
-                    let anchor = handle.anchor(in: selection.insetBy(dx: 1.5, dy: 1.5))
-                    let path = NSBezierPath()
-                    path.lineWidth = 2.5
+                    let anchor = handle.anchor(in: handleRect)
                     if (handle.movesLeft || handle.movesRight) && (handle.movesBottom || handle.movesTop) {
                         let dx: CGFloat = handle.movesLeft ? 11.5 : -11.5
                         let dy: CGFloat = handle.movesBottom ? 11.5 : -11.5
-                        path.move(to: CGPoint(x: anchor.x + dx, y: anchor.y))
-                        path.line(to: anchor)
-                        path.line(to: CGPoint(x: anchor.x, y: anchor.y + dy))
+                        context.move(to: CGPoint(x: anchor.x + dx, y: anchor.y))
+                        context.addLine(to: anchor)
+                        context.addLine(to: CGPoint(x: anchor.x, y: anchor.y + dy))
                     } else {
                         let horizontal = handle.movesBottom || handle.movesTop
-                        path.move(to: CGPoint(x: anchor.x - (horizontal ? 6 : 0),
-                                              y: anchor.y - (horizontal ? 0 : 6)))
-                        path.line(to: CGPoint(x: anchor.x + (horizontal ? 6 : 0),
-                                              y: anchor.y + (horizontal ? 0 : 6)))
+                        context.move(to: CGPoint(x: anchor.x - (horizontal ? 6 : 0),
+                                                 y: anchor.y - (horizontal ? 0 : 6)))
+                        context.addLine(to: CGPoint(x: anchor.x + (horizontal ? 6 : 0),
+                                                    y: anchor.y + (horizontal ? 0 : 6)))
                     }
-                    path.stroke()
                 }
+                context.strokePath()
             }
-        } else {
-            let text = "Drag to capture · Esc to cancel" as NSString
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 14, weight: .medium), .foregroundColor: NSColor.white
-            ]
-            let size = text.size(withAttributes: attributes)
+        } else if !isInEditor {
+            let size = Self.promptTextSize
             let frame = CGRect(x: (bounds.width - size.width) / 2, y: bounds.height - 76,
                                width: size.width, height: size.height)
-            NSColor.black.withAlphaComponent(0.5).setFill()
-            NSBezierPath(roundedRect: frame.insetBy(dx: -16, dy: -10), xRadius: 10, yRadius: 10).fill()
-            text.draw(in: frame, withAttributes: attributes)
+            let pill = frame.insetBy(dx: -16, dy: -10)
+            guard dirtyRect.intersects(pill) else { return }
+            context.setFillColor(NSColor.black.withAlphaComponent(0.5).cgColor)
+            context.addPath(CGPath(roundedRect: pill, cornerWidth: 10, cornerHeight: 10, transform: nil))
+            context.fillPath()
+            Self.promptText.draw(in: frame, withAttributes: Self.promptAttributes)
         }
     }
 
@@ -236,19 +385,22 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         if let selection {
             commitText()
             let position = convert(event.locationInWindow, from: nil)
-            if let handle = resizeHandle(at: position), toolbar.isHidden || !toolbar.frame.contains(position) {
+            let toolbarVisible = _toolbar?.isHidden == false
+            let toolbarFrame = _toolbar?.frame ?? .zero
+            if let handle = resizeHandle(at: position), !toolbarVisible || !toolbarFrame.contains(position) {
                 cancelGesture(); selectedID = nil
                 window?.makeKey(); window?.makeFirstResponder(self)
-                areaResize = (position, selection, toolbar.frame, annotationOffset, handle)
+                areaResize = (position, selection, toolbarFrame, annotationOffset, handle)
                 NSCursor.closedHand.set()
-                needsDisplay = true
+                redrawOverlay(selection.insetBy(dx: -16, dy: -16))
                 return
             }
             if isSelectionBorder(position) {
                 cancelGesture()
                 window?.makeKey(); window?.makeFirstResponder(self)
-                areaDrag = (position, selection, toolbar.frame)
-                NSCursor.closedHand.set(); needsDisplay = true
+                areaDrag = (position, selection, toolbarFrame)
+                NSCursor.closedHand.set()
+                redrawOverlay(selection.insetBy(dx: -16, dy: -16))
                 return
             }
             guard selection.contains(position) else { return }
@@ -257,7 +409,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             selectedID = nil
             if tool == .select {
                 if let annotation = document.hit(at: point) {
-                    selectedID = annotation.id; style = annotation.style; toolbar.setStyle(style)
+                    selectedID = annotation.id; style = annotation.style; _toolbar?.setStyle(style)
                     if event.clickCount == 2, annotation.tool == .text { beginText(annotation); return }
                     moveOriginal = annotation; draft = annotation; annotationOrigin = point
                 }
@@ -281,46 +433,64 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         window?.makeFirstResponder(self)
         dragOrigin = convert(event.locationInWindow, from: nil)
         selection = nil
-        toolbar.isHidden = true
-        needsDisplay = true
+        _toolbar?.isHidden = true
+        updateDimLayers()
+        redrawOverlay()
     }
 
     override func mouseDragged(with event: NSEvent) {
         if areaResize != nil { resizeSelection(with: event); return }
         if areaDrag != nil { moveSelection(with: event); return }
-        if annotationOrigin != nil { updateAnnotation(event); return }
+        if annotationOrigin != nil { updateAnnotation(event, isFinal: false); return }
         guard let dragOrigin, !isExporting else { return }
-        selection = SelectionGeometry.rectangle(from: dragOrigin,
-                                                to: convert(event.locationInWindow, from: nil), in: bounds)
-        needsDisplay = true
+        let previous = selection
+        let next = SelectionGeometry.rectangle(from: dragOrigin,
+                                               to: convert(event.locationInWindow, from: nil), in: bounds)
+        selection = next
+        updateDimLayers()
+        if let previous {
+            redrawOverlay(previous.union(next).insetBy(dx: -4, dy: -4))
+        } else {
+            redrawOverlay(promptPillRect().union(next.insetBy(dx: -4, dy: -4)))
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
         if areaResize != nil {
             resizeSelection(with: event); areaResize = nil
             if let selection { onResizeSelection?(selection) }
-            cursorUpdate(with: event); needsDisplay = true
+            window?.invalidateCursorRects(for: self)
+            cursorUpdate(with: event)
+            redrawOverlay(selection?.insetBy(dx: -16, dy: -16))
             return
         }
         if areaDrag != nil {
             moveSelection(with: event)
             areaDrag = nil
             if let selection { onMoveSelection?(selection) }
-            cursorUpdate(with: event); needsDisplay = true
+            window?.invalidateCursorRects(for: self)
+            cursorUpdate(with: event)
+            redrawOverlay(selection?.insetBy(dx: -16, dy: -16))
             return
         }
         if annotationOrigin != nil {
-            updateAnnotation(event)
+            updateAnnotation(event, isFinal: true)
             if let draft { document.commit(draft) }
             cancelGesture(); changed(); return
         }
         guard let dragOrigin, !isExporting else { return }
+        let previous = selection
         self.dragOrigin = nil
         let rectangle = SelectionGeometry.rectangle(from: dragOrigin,
                                                      to: convert(event.locationInWindow, from: nil), in: bounds)
         selection = rectangle.width > 0 && rectangle.height > 0 ? rectangle : nil
-        needsDisplay = true
-        if let selection { onSelect?(selection) }
+        updateDimLayers()
+        if let selection {
+            redrawOverlay((previous ?? selection).union(selection).insetBy(dx: -16, dy: -16))
+            onSelect?(selection)
+        } else {
+            redrawOverlay()
+        }
     }
 
     func showToolbar() {
@@ -329,10 +499,11 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         if let screen = window?.screen {
             usableBounds = screen.visibleFrame.offsetBy(dx: -snapshot.frame.minX, dy: -snapshot.frame.minY)
         }
-        toolbar.frame = SelectionGeometry.toolbarFrame(selection: selection,
-                                                        size: CaptureToolbar.preferredSize, bounds: usableBounds)
-        toolbar.movementBounds = usableBounds
-        toolbar.isHidden = false
+        let bar = toolbar
+        bar.frame = SelectionGeometry.toolbarFrame(selection: selection,
+                                                    size: CaptureToolbar.preferredSize, bounds: usableBounds)
+        bar.movementBounds = usableBounds
+        bar.isHidden = false
         window?.invalidateCursorRects(for: self)
     }
 
@@ -342,13 +513,18 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         guard !isInEditor, !isExporting, let selection, prepareForExport() else { return false }
         restoreTemporaryTool()
         isInEditor = true
-        toolbar.removeFromSuperview()
-        toolbar.isInEditor = true
+        let bar = toolbar
+        bar.removeFromSuperview()
+        bar.isInEditor = true
         removeFromSuperview()
         frame = CGRect(origin: .zero, size: selection.size)
         bounds = selection
+        overlayCanvas.frame = selection
+        overlayCanvas.bounds = selection
         clipsToBounds = true
-        needsDisplay = true
+        updateBackdropLayer()
+        updateDimLayers()
+        redrawOverlay()
         return true
     }
 
@@ -366,25 +542,28 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         cancelText(); cancelGesture(); selectedID = nil
         selection = nil
         dragOrigin = nil
-        toolbar.isHidden = true
-        needsDisplay = true
+        _toolbar?.isHidden = true
+        updateDimLayers()
+        redrawOverlay()
     }
 
     override func keyDown(with event: NSEvent) {
         if handleToolShortcut(event) { return }
         if event.keyCode == 53 {
             if let areaResize {
-                selection = areaResize.selection; toolbar.frame = areaResize.toolbar; annotationOffset = areaResize.offset
+                selection = areaResize.selection; _toolbar?.frame = areaResize.toolbar; annotationOffset = areaResize.offset
                 self.areaResize = nil
+                updateDimLayers()
                 window?.invalidateCursorRects(for: self); changed(); return
             }
             if let areaDrag {
-                selection = areaDrag.selection; toolbar.frame = areaDrag.toolbar
+                selection = areaDrag.selection; _toolbar?.frame = areaDrag.toolbar
                 self.areaDrag = nil
+                updateDimLayers()
                 window?.invalidateCursorRects(for: self); changed(); return
             }
             if annotationOrigin != nil { cancelGesture(); changed(); return }
-            if dragOrigin != nil { dragOrigin = nil; selection = nil; changed(); return }
+            if dragOrigin != nil { dragOrigin = nil; selection = nil; updateDimLayers(); changed(); return }
             if selectedID != nil { selectedID = nil; changed(); return }
             onCancel?(); return
         }
@@ -449,7 +628,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     private func updateTool(_ newTool: AnnotationTool) {
         tool = newTool
-        toolbar.setTool(newTool)
+        _toolbar?.setTool(newTool)
         changed()
         window?.invalidateCursorRects(for: self)
         toolCursor.set()
@@ -478,6 +657,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     private func resizeSelection(with event: NSEvent) {
         guard let areaResize, !isExporting else { return }
+        let previous = selection
         let point = convert(event.locationInWindow, from: nil)
         let original = areaResize.selection
         let rectangle = SelectionGeometry.resized(original, handle: areaResize.handle,
@@ -485,27 +665,35 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         selection = rectangle
         annotationOffset = CGPoint(x: areaResize.offset.x + original.minX - rectangle.minX,
                                    y: areaResize.offset.y + original.minY - rectangle.minY)
-        toolbar.frame = SelectionGeometry.resizedToolbar(original: areaResize.toolbar, from: original,
-                                                         to: rectangle, bounds: toolbar.movementBounds ?? bounds)
-        window?.invalidateCursorRects(for: self); needsDisplay = true
+        if let toolbar = _toolbar {
+            toolbar.frame = SelectionGeometry.resizedToolbar(original: areaResize.toolbar, from: original,
+                                                             to: rectangle, bounds: toolbar.movementBounds ?? bounds)
+        }
+        updateDimLayers()
+        redrawOverlay((previous ?? rectangle).union(rectangle).insetBy(dx: -16, dy: -16))
     }
 
     private func moveSelection(with event: NSEvent) {
         guard let areaDrag, !isExporting else { return }
+        let previous = selection
         let point = convert(event.locationInWindow, from: nil)
         let original = areaDrag.selection
         let origin = CGPoint(x: min(max(original.minX + point.x - areaDrag.start.x, bounds.minX), bounds.maxX - original.width),
                              y: min(max(original.minY + point.y - areaDrag.start.y, bounds.minY), bounds.maxY - original.height))
-        selection = CGRect(origin: origin, size: original.size)
-        let limit = toolbar.movementBounds ?? bounds
-        toolbar.frame.origin = CGPoint(
-            x: min(max(areaDrag.toolbar.minX + origin.x - original.minX, limit.minX), max(limit.minX, limit.maxX - toolbar.frame.width)),
-            y: min(max(areaDrag.toolbar.minY + origin.y - original.minY, limit.minY), max(limit.minY, limit.maxY - toolbar.frame.height)))
-        window?.invalidateCursorRects(for: self)
-        NSCursor.closedHand.set(); needsDisplay = true
+        let next = CGRect(origin: origin, size: original.size)
+        selection = next
+        if let toolbar = _toolbar {
+            let limit = toolbar.movementBounds ?? bounds
+            toolbar.frame.origin = CGPoint(
+                x: min(max(areaDrag.toolbar.minX + origin.x - original.minX, limit.minX), max(limit.minX, limit.maxX - toolbar.frame.width)),
+                y: min(max(areaDrag.toolbar.minY + origin.y - original.minY, limit.minY), max(limit.minY, limit.maxY - toolbar.frame.height)))
+        }
+        updateDimLayers()
+        NSCursor.closedHand.set()
+        redrawOverlay((previous ?? next).union(next).insetBy(dx: -16, dy: -16))
     }
 
-    private func updateAnnotation(_ event: NSEvent) {
+    private func updateAnnotation(_ event: NSEvent, isFinal: Bool) {
         guard !isExporting, let selection, let origin = annotationOrigin else { return }
         let previousBounds = draft?.bounds
         let position = convert(event.locationInWindow, from: nil)
@@ -517,7 +705,14 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             point = SelectionGeometry.clamped(point, to: CGRect(x: -annotationOffset.x, y: -annotationOffset.y,
                                                                width: selection.width, height: selection.height))
             if annotation.tool == .pen {
-                if annotation.points.last != point { annotation.points.append(point) }
+                if let last = annotation.points.last {
+                    let dx = point.x - last.x, dy = point.y - last.y
+                    if (isFinal && last != point) || (dx * dx + dy * dy >= 2.25) {
+                        annotation.points.append(point)
+                    }
+                } else {
+                    annotation.points.append(point)
+                }
             } else { annotation.points = [origin, point] }
             draft = annotation
         }
@@ -525,15 +720,15 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             let margin = max(20, draft.style.width * 4)
             let dirty = (previousBounds ?? draft.bounds).union(draft.bounds).insetBy(dx: -margin, dy: -margin)
                 .offsetBy(dx: contentOrigin.x, dy: contentOrigin.y)
-            setNeedsDisplay(dirty.intersection(selection.insetBy(dx: -1, dy: -1)))
+            redrawOverlay(dirty.intersection(selection.insetBy(dx: -1, dy: -1)))
         }
     }
 
     private func cancelGesture() { draft = nil; moveOriginal = nil; annotationOrigin = nil }
     private func changed() {
-        toolbar.updateHistory(canUndo: document.canUndo, canRedo: document.canRedo)
-        toolbar.setContextualTool(document.annotations.first(where: { $0.id == selectedID })?.tool ?? tool)
-        needsDisplay = true
+        _toolbar?.updateHistory(canUndo: document.canUndo, canRedo: document.canRedo)
+        _toolbar?.setContextualTool(document.annotations.first(where: { $0.id == selectedID })?.tool ?? tool)
+        redrawOverlay(selection?.insetBy(dx: -16, dy: -16))
     }
     private func changeStyle(_ newStyle: AnnotationStyle) {
         guard !isExporting else { return }
@@ -575,8 +770,15 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         editor.delegate = self
         editor.onCommit = { [weak self] in self?.commitText() }
         editor.onCancel = { [weak self] in self?.cancelText() }
-        textEditor = editor; addSubview(editor); window?.makeFirstResponder(editor)
-        resizeTextEditor(); needsDisplay = true
+        textEditor = editor
+        if let toolbar = _toolbar, toolbar.superview === self {
+            addSubview(editor, positioned: .below, relativeTo: toolbar)
+        } else {
+            addSubview(editor)
+        }
+        window?.makeFirstResponder(editor)
+        resizeTextEditor()
+        redrawOverlay(selection.insetBy(dx: -16, dy: -16))
     }
 
     func textDidChange(_ notification: Notification) { resizeTextEditor() }

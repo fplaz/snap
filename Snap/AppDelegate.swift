@@ -44,12 +44,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
             historyWindow?.hide()
             uploadPanel?.show()
         }
-        account.onChanged = { [weak account, weak uploads, weak history, weak uploadPanel] in
+        account.onChanged = { [weak account, weak uploads, weak history, weak historyWindow, weak uploadPanel] in
             uploadPanel?.close()
             uploads?.accountChanged(); history?.accountChanged()
-            if account?.id != nil { history?.refresh() }
+            if account?.id != nil, historyWindow?.isVisible == true { history?.refresh() }
         }
-        uploads.onUploaded = { [weak history] in history?.refresh() }
+        uploads.onUploaded = { [weak history, weak historyWindow] in
+            if historyWindow?.isVisible == true { history?.refresh() }
+            else { history?.markNeedsRefresh() }
+        }
         self.account = account; self.uploads = uploads; self.history = history; self.historyWindow = historyWindow
         let annotationSettings = AnnotationSettings()
         let settingsWindow = SettingsWindow(settings: annotationSettings)

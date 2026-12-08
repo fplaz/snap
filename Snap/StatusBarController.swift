@@ -1,11 +1,11 @@
 import AppKit
 import Carbon
-import Combine
 import Sparkle
 
 @MainActor
-final class StatusBarController: NSObject {
+final class StatusBarController: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let statusMenu = NSMenu()
     private let capture: CaptureCoordinator
     private let account: AccountController
     private let uploads: UploadCoordinator
@@ -13,7 +13,6 @@ final class StatusBarController: NSObject {
     private let tutorial: TutorialWindow
     private let settings: SettingsWindow
     private let updater: SPUStandardUpdaterController
-    private var observers: [AnyCancellable] = []
     private var shortcut: GlobalShortcut?
 
     init(capture: CaptureCoordinator, account: AccountController, uploads: UploadCoordinator,
@@ -30,14 +29,9 @@ final class StatusBarController: NSObject {
             button.toolTip = "Snap — ⌘⇧7 annotate"
         }
         shortcut = GlobalShortcut { [weak capture] in capture?.start() }
-        for publisher in [account.objectWillChange, uploads.objectWillChange] {
-            observers.append(publisher.sink { [weak self] in DispatchQueue.main.async { self?.rebuildMenu() } })
-        }
-        observers.append(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
-            .sink { [weak self] _ in DispatchQueue.main.async { self?.rebuildMenu() } })
-        observers.append(updater.updater.publisher(for: \.canCheckForUpdates)
-            .sink { [weak self] _ in DispatchQueue.main.async { self?.rebuildMenu() } })
-        rebuildMenu()
+        statusMenu.autoenablesItems = false
+        statusMenu.delegate = self
+        item.menu = statusMenu
     }
 
     private static func menuBarIcon() -> NSImage {
@@ -77,9 +71,8 @@ final class StatusBarController: NSObject {
         return image
     }
 
-    private func rebuildMenu() {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
         let title = NSMenuItem(title: "SNAP", action: nil, keyEquivalent: "")
         title.isEnabled = false; menu.addItem(title)
         if account.id != nil {
@@ -131,7 +124,6 @@ final class StatusBarController: NSObject {
         let quit = NSMenuItem(title: "Quit Snap", action: #selector(quit), keyEquivalent: "")
         quit.target = self
         menu.addItem(quit)
-        item.menu = menu
     }
 
     @objc private func takeScreenshot() {

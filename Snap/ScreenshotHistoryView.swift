@@ -70,7 +70,15 @@ struct ScreenshotHistoryView: View {
                 } else {
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 16)], spacing: 16) {
-                            ForEach(history.files) { file in card(file) }
+                            ForEach(history.files) { file in
+                                HistoryCardView(
+                                    file: file,
+                                    thumbnail: history.thumbnails[file.id],
+                                    isActionBusy: history.actionID != nil,
+                                    onAppear: { history.requestThumbnail(file.id) },
+                                    onCopyOrRetry: { history.copyLink(file, retrySharing: !file.isPublic) }
+                                ).equatable()
+                            }
                         }
                         if history.nextPage != nil { Button("Load More") { history.loadMore() }.disabled(history.isLoading).padding() }
                     }
@@ -83,23 +91,35 @@ struct ScreenshotHistoryView: View {
         .background(Color(nsColor: NSColor(white: 0.045, alpha: 1)))
         .preferredColorScheme(.dark)
     }
+}
 
-    private func card(_ file: DriveFile) -> some View {
+private struct HistoryCardView: View, Equatable {
+    let file: DriveFile
+    let thumbnail: NSImage?
+    let isActionBusy: Bool
+    let onAppear: () -> Void
+    let onCopyOrRetry: () -> Void
+
+    static func == (lhs: HistoryCardView, rhs: HistoryCardView) -> Bool {
+        lhs.file == rhs.file && lhs.thumbnail === rhs.thumbnail && lhs.isActionBusy == rhs.isActionBusy
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ZStack {
                 Rectangle().fill(.white.opacity(0.035))
-                if let image = history.thumbnails[file.id] {
+                if let image = thumbnail {
                     Image(nsImage: image).resizable().scaledToFit()
                 } else { Image(systemName: "photo").font(.title).foregroundStyle(.secondary) }
             }.frame(height: 130).clipped().clipShape(RoundedRectangle(cornerRadius: 6))
-                .onAppear { history.requestThumbnail(file.id) }
+                .onAppear(perform: onAppear)
             Text(file.name ?? "Screenshot").font(.callout).lineLimit(1)
             if let date = file.createdDate {
                 Text(date, format: .dateTime.month().day().hour().minute()).font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                Button(file.isPublic ? "Copy Link" : "Retry Sharing") { history.copyLink(file, retrySharing: !file.isPublic) }
-                    .disabled(history.actionID != nil)
+                Button(file.isPublic ? "Copy Link" : "Retry Sharing", action: onCopyOrRetry)
+                    .disabled(isActionBusy)
                 Spacer()
                 Button { if let url = file.viewingURL { NSWorkspace.shared.open(url) } } label: { Image(systemName: "arrow.up.right.square") }
                     .help("Open in Drive").disabled(file.viewingURL == nil)
@@ -115,6 +135,7 @@ final class ScreenshotHistoryWindow {
     private let uploads: UploadCoordinator
     private let history: ScreenshotHistoryController
     private var accountObservation: AnyCancellable?
+    var isVisible: Bool { window?.isVisible == true }
     init(account: AccountController, uploads: UploadCoordinator, history: ScreenshotHistoryController) {
         self.account = account; self.uploads = uploads; self.history = history
         accountObservation = account.$id.sink { [weak self] id in
@@ -135,6 +156,6 @@ final class ScreenshotHistoryWindow {
             window.center(); self.window = window
         }
         NSApp.activate(ignoringOtherApps: true); window?.makeKeyAndOrderFront(nil)
-        if account.id != nil, history.files.isEmpty { history.refresh() }
+        if account.id != nil, history.files.isEmpty || history.needsRefresh { history.refresh() }
     }
 }

@@ -42,6 +42,7 @@ final class CaptureCoordinator {
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                ScreenCaptureService.invalidateDisplayCache()
                 guard let self, self.editorWindow == nil else { return }
                 self.cancel()
             }
@@ -148,13 +149,20 @@ final class CaptureCoordinator {
         os_signpost(.end, log: log, name: "Release to toolbar", signpostID: signpost)
     }
 
-    private func crop() throws -> CGImage {
+    private struct ExportInput: @unchecked Sendable {
+        let image: CGImage
+        let selection: CGRect
+        let logicalSize: CGSize
+        let annotations: [Annotation]
+    }
+
+    private func exportInput() throws -> ExportInput {
         guard let selection = session.selection, let snapshot = snapshots[selection.displayID] else {
             throw CaptureError.invalidSelection
         }
-        return try ScreenshotExporter.compose(image: snapshot.image, selection: selection.rectangle,
-                                              logicalSize: snapshot.logicalSize,
-                                              annotations: activeView?.exportAnnotations ?? document.annotations)
+        return ExportInput(image: snapshot.image, selection: selection.rectangle,
+                           logicalSize: snapshot.logicalSize,
+                           annotations: activeView?.exportAnnotations ?? document.annotations)
     }
 
     private func prepareOutput() -> Bool {
@@ -199,11 +207,11 @@ final class CaptureCoordinator {
     }
 
     private func refreshUploadAvailability() {
-        editorWindow?.canvas.toolbar.setUploadAvailability(uploads?.canUpload == true,
-            hint: uploads?.uploadHint ?? "Sign in from the Snap menu to upload")
+        let available = uploads?.canUpload == true
+        let hint = uploads?.uploadHint ?? "Sign in from the Snap menu to upload"
+        editorWindow?.canvas.setUploadAvailability(available, hint: hint)
         for panel in panels.values {
-            (panel.contentView as? CaptureOverlayView)?.toolbar.setUploadAvailability(uploads?.canUpload == true,
-                hint: uploads?.uploadHint ?? "Sign in from the Snap menu to upload")
+            (panel.contentView as? CaptureOverlayView)?.setUploadAvailability(available, hint: hint)
         }
     }
 
@@ -212,17 +220,21 @@ final class CaptureCoordinator {
               let id = session.beginExport() else { return }
         setExporting(true)
         do {
-            let image = try crop()
+            let input = try exportInput()
             exportTask = Task { [weak self] in
                 do {
-                    let png = try await Task.detached(priority: .userInitiated) { try ScreenshotExporter.png(image: image) }.value
+                    let png = try await Task.detached(priority: .userInitiated) {
+                        let composed = try ScreenshotExporter.compose(image: input.image, selection: input.selection,
+                                                                      logicalSize: input.logicalSize, annotations: input.annotations)
+                        return try ScreenshotExporter.png(image: composed)
+                    }.value
                     guard let self, !Task.isCancelled, self.session.isExporting(id) else { return }
                     let job = try await uploads.stage(png)
                     guard !Task.isCancelled, self.session.isExporting(id) else {
                         uploads.discardLocal(); return
                     }
                     self.finish(restoreFocus: true)
-                    uploads.begin(job)
+                    uploads.begin(job, png: png)
                 } catch { self?.exportFailed(error, id: id) }
             }
         } catch { exportFailed(error, id: id) }
@@ -233,11 +245,18 @@ final class CaptureCoordinator {
         guard let id = session.beginExport() else { return }
         setExporting(true)
         do {
-            let image = try crop()
+            let input = try exportInput()
+            // Dismiss capture overlays immediately so copy feels instant while PNG encodes off-main-thread.
+            if editorWindow == nil {
+                for panel in panels.values { panel.orderOut(nil) }
+                NSCursor.arrow.set()
+            }
             exportTask = Task { [weak self] in
                 do {
                     let data = try await Task.detached(priority: .userInitiated) {
-                        try ScreenshotExporter.png(image: image)
+                        let composed = try ScreenshotExporter.compose(image: input.image, selection: input.selection,
+                                                                      logicalSize: input.logicalSize, annotations: input.annotations)
+                        return try ScreenshotExporter.png(image: composed)
                     }.value
                     guard let self, !Task.isCancelled, self.session.isExporting(id) else { return }
                     let item = NSPasteboardItem()
@@ -273,15 +292,24 @@ final class CaptureCoordinator {
                 return
             }
             do {
-                let image = try self.crop()
+                let input = try self.exportInput()
+                if self.editorWindow == nil {
+                    for overlay in self.panels.values { overlay.orderOut(nil) }
+                    NSCursor.arrow.set()
+                }
                 self.exportTask = Task { [weak self] in
                     do {
                         let data = try await Task.detached(priority: .userInitiated) {
-                            try ScreenshotExporter.png(image: image)
+                            let composed = try ScreenshotExporter.compose(image: input.image, selection: input.selection,
+                                                                          logicalSize: input.logicalSize, annotations: input.annotations)
+                            return try ScreenshotExporter.png(image: composed)
                         }.value
                         guard let self, !Task.isCancelled, self.session.isExporting(id) else { return }
-                        // Commit the atomic file write after the final cancellation check.
-                        try data.write(to: url, options: .atomic)
+                        // Commit the atomic file write off the main thread after the cancellation check.
+                        try await Task.detached(priority: .userInitiated) {
+                            try data.write(to: url, options: .atomic)
+                        }.value
+                        guard !Task.isCancelled, self.session.isExporting(id) else { return }
                         self.finish(restoreFocus: true)
                     } catch { self?.exportFailed(error, id: id) }
                 }
@@ -296,6 +324,7 @@ final class CaptureCoordinator {
         exportTask = nil
         setExporting(false)
         editorWindow?.makeKeyAndOrderFront(nil)
+        for panel in panels.values { panel.orderFrontRegardless() }
         if let selection = session.selection {
             panels[selection.displayID]?.makeKey()
         }

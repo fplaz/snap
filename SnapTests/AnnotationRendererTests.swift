@@ -180,6 +180,37 @@ final class AnnotationRendererTests: XCTestCase {
         XCTAssertEqual(try ScreenshotExporter.png(image: composed), try ScreenshotExporter.png(image: cropped))
     }
 
+    func testCroppedBlurOnlyRasterizesRequestedRegionWithoutEdgeSeams() throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 400, height: 300, bitsPerComponent: 8,
+                                             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+        context.setFillColor(CGColor(gray: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 200, height: 300))
+        let source = try XCTUnwrap(context.makeImage())
+        let region = try AnnotationRenderer.blurredRegion(source, logicalSize: CGSize(width: 400, height: 300),
+                                                          region: CGRect(x: 200, y: 100, width: 40, height: 30), radius: 8)
+        XCTAssertEqual(region.image.width, 40)
+        XCTAssertEqual(region.image.height, 30)
+        XCTAssertEqual(region.logicalRect, CGRect(x: 200, y: 100, width: 40, height: 30))
+        // The left edge of the cropped region borders the black half of the full display,
+        // so it must blend darker pixels from outside the crop rather than clamping at x=200.
+        let leftEdge = try pixel(region.image, x: 0, yFromBottom: 15)
+        XCTAssertLessThan(leftEdge[0], 200)
+    }
+
+    func testComposedImageIsOpaqueRGB() throws {
+        let annotation = Annotation(tool: .line, points: [CGPoint(x: 10, y: 20), CGPoint(x: 80, y: 20)],
+                                    style: AnnotationStyle(color: .red, width: 4))
+        let composed = try ScreenshotExporter.compose(image: background(width: 100, height: 80),
+                                                      selection: CGRect(x: 0, y: 0, width: 100, height: 80),
+                                                      logicalSize: CGSize(width: 100, height: 80), annotations: [annotation])
+        XCTAssertEqual(composed.alphaInfo, .noneSkipLast)
+        let png = try ScreenshotExporter.png(image: composed)
+        XCTAssertGreaterThan(png.count, 0)
+    }
+
     func testMultilineUnicodeTextProducesComposedPNG() throws {
         let text = Annotation(tool: .text, points: [], style: AnnotationStyle(color: .black, fontSize: 16),
                               text: "Hello\n世界", textRect: CGRect(x: 5, y: 5, width: 90, height: 65))

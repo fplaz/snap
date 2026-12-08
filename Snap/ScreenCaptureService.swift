@@ -2,6 +2,35 @@ import AppKit
 import ScreenCaptureKit
 
 enum ScreenCaptureService {
+    private actor DisplayCache {
+        private var displays: [CGDirectDisplayID: SCDisplay] = [:]
+
+        func resolve(_ requested: [Display]) -> [CGDirectDisplayID: SCDisplay]? {
+            var matched: [CGDirectDisplayID: SCDisplay] = [:]
+            for screen in requested {
+                guard let display = displays[screen.id] else { return nil }
+                matched[screen.id] = display
+            }
+            return matched
+        }
+
+        func store(_ available: [SCDisplay]) {
+            var updated: [CGDirectDisplayID: SCDisplay] = [:]
+            for display in available { updated[display.displayID] = display }
+            displays = updated
+        }
+
+        func invalidate() {
+            displays.removeAll()
+        }
+    }
+
+    private static let displayCache = DisplayCache()
+
+    static func invalidateDisplayCache() {
+        Task { await displayCache.invalidate() }
+    }
+
     static func isPermissionDenied(_ error: Error) -> Bool {
         let failure = error as NSError
         return failure.domain == SCStreamError.errorDomain &&
@@ -29,11 +58,28 @@ enum ScreenCaptureService {
     }
 
     static func capture(displays: [Display]) async throws -> [DisplaySnapshot] {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        if let cached = await displayCache.resolve(displays) {
+            do {
+                return try await captureSnapshots(displays: displays, resolved: cached)
+            } catch {
+                if error is CancellationError || isPermissionDenied(error) { throw error }
+                await displayCache.invalidate()
+            }
+        }
+        // Excluding desktop windows trims WindowServer IPC; SCContentFilter(display:excludingWindows:[]) still captures the full display.
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         try Task.checkCancellation()
-        return try await withThrowingTaskGroup(of: DisplaySnapshot.self) { group in
+        await displayCache.store(content.displays)
+        guard let resolved = await displayCache.resolve(displays) else {
+            throw CaptureError.displayUnavailable
+        }
+        return try await captureSnapshots(displays: displays, resolved: resolved)
+    }
+
+    private static func captureSnapshots(displays: [Display], resolved: [CGDirectDisplayID: SCDisplay]) async throws -> [DisplaySnapshot] {
+        try await withThrowingTaskGroup(of: DisplaySnapshot.self) { group in
             for screen in displays {
-                guard let display = content.displays.first(where: { $0.displayID == screen.id }) else {
+                guard let display = resolved[screen.id] else {
                     throw CaptureError.displayUnavailable
                 }
                 group.addTask {

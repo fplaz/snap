@@ -63,15 +63,15 @@ final class UploadCoordinator: ObservableObject {
         return job
     }
 
-    func begin(_ job: PendingUpload) {
+    func begin(_ job: PendingUpload, png: Data? = nil) {
         guard !isWorking, accountID() == job.accountID, pending?.id == job.id else { return }
-        launch(job)
+        launch(job, prefetchedPNG: png)
     }
 
     func retry() {
         guard let pending, !isWorking, accountID() == pending.accountID else { return }
         clipboardAtStart = readClipboardVersion()
-        launch(pending)
+        launch(pending, prefetchedPNG: nil)
     }
 
     func replaceFolderAndRetry() {
@@ -102,7 +102,7 @@ final class UploadCoordinator: ObservableObject {
 
     func stop() { generation = UUID(); task?.cancel(); task = nil }
 
-    private func launch(_ original: PendingUpload) {
+    private func launch(_ original: PendingUpload, prefetchedPNG: Data?) {
         guard let store else { return }
         generation = UUID()
         let run = generation
@@ -112,27 +112,48 @@ final class UploadCoordinator: ObservableObject {
             guard let self else { return }
             var job = original
             do {
-                let source = store.pngURL(job)
-                let png = try await Task.detached { try Data(contentsOf: source) }.value
+                let png: Data
+                if let prefetchedPNG {
+                    png = prefetchedPNG
+                } else {
+                    let source = store.pngURL(job)
+                    png = try await Task.detached { try Data(contentsOf: source) }.value
+                }
                 try self.check(run, account: job.accountID)
+                var freshlyAllocatedID = false
                 if job.fileID == nil {
                     job.fileID = try await self.drive.generateID(account: job.accountID)
                     try self.check(run, account: job.accountID)
-                    try store.save(job); self.pending = job
+                    freshlyAllocatedID = true
                 }
                 let id = job.fileID!
-                var file = try await self.drive.file(id, account: job.accountID)
-                try self.check(run, account: job.accountID)
-                if let existing = file, !DriveClient.matches(existing, png: png, operation: job.id.uuidString) { throw CloudError.fileConflict }
+                var file: DriveFile?
+                if !freshlyAllocatedID {
+                    file = try await self.drive.file(id, account: job.accountID)
+                    try self.check(run, account: job.accountID)
+                    if let existing = file, !DriveClient.matches(existing, png: png, operation: job.id.uuidString) {
+                        throw CloudError.fileConflict
+                    }
+                }
+                var uploadedNow = false
                 if file == nil {
-                    let folder = try await self.resolveFolder(account: job.accountID, run: run)
+                    let (folder, verified) = try await self.resolveFolder(account: job.accountID, run: run, verifyConfirmed: false)
                     try self.check(run, account: job.accountID)
                     job.stage = .uploading; try store.save(job); self.pending = job; self.status = "Uploading screenshot…"
-                    file = try await self.drive.upload(id: id, name: job.name, operation: job.id.uuidString, folder: folder, png: png, account: job.accountID)
+                    do {
+                        file = try await self.drive.upload(id: id, name: job.name, operation: job.id.uuidString,
+                                                           folder: folder, png: png, account: job.accountID)
+                    } catch CloudError.http(404, _) where !verified {
+                        // Cached folder may have been deleted in Drive; verify and surface folderMissing if so.
+                        _ = try await self.resolveFolder(account: job.accountID, run: run, verifyConfirmed: true)
+                        file = try await self.drive.upload(id: id, name: job.name, operation: job.id.uuidString,
+                                                           folder: folder, png: png, account: job.accountID)
+                    }
                     try self.check(run, account: job.accountID)
+                    uploadedNow = true
                 }
                 job.stage = .sharing; try store.save(job); self.pending = job; self.status = "Creating viewing link…"
-                let shared = try await self.drive.share(id, account: job.accountID)
+                let shared = try await self.drive.share(id, knownUnshared: uploadedNow, account: job.accountID)
                 try self.check(run, account: job.accountID)
                 guard let link = shared.viewingURL else { throw CloudError.invalidResponse }
                 // Cleanup failure must not turn a completed public upload into another upload.
@@ -160,27 +181,30 @@ final class UploadCoordinator: ObservableObject {
         guard generation == run, accountID() == account else { throw CancellationError() }
     }
 
-    private func resolveFolder(account: String, run: UUID) async throws -> String {
+    private func resolveFolder(account: String, run: UUID, verifyConfirmed: Bool) async throws -> (id: String, verified: Bool) {
         guard let store else { throw CloudError.invalidResponse }
         if let record = store.folder(account) {
+            if record.confirmed && !verifyConfirmed {
+                return (record.id, false)
+            }
             if let folder = try await drive.file(record.id, account: account) {
                 try check(run, account: account)
                 guard folder.trashed != true, folder.mimeType == "application/vnd.google-apps.folder",
                       folder.appProperties?["snapKind"] == "folder" else { throw CloudError.folderMissing }
                 try store.setFolder(FolderRecord(id: record.id, confirmed: true), account: account)
-                return record.id
+                return (record.id, true)
             }
             try check(run, account: account)
             if record.confirmed { throw CloudError.folderMissing }
             _ = try await drive.createFolder(id: record.id, account: account)
             try check(run, account: account)
             try store.setFolder(FolderRecord(id: record.id, confirmed: true), account: account)
-            return record.id
+            return (record.id, true)
         }
         if let existing = try await drive.findFolder(account: account) {
             try check(run, account: account)
             try store.setFolder(FolderRecord(id: existing.id, confirmed: true), account: account)
-            return existing.id
+            return (existing.id, true)
         }
         let id = try await drive.generateID(account: account)
         try check(run, account: account)
@@ -188,6 +212,6 @@ final class UploadCoordinator: ObservableObject {
         _ = try await drive.createFolder(id: id, account: account)
         try check(run, account: account)
         try store.setFolder(FolderRecord(id: id, confirmed: true), account: account)
-        return id
+        return (id, true)
     }
 }

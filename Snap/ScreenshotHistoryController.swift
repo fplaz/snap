@@ -4,13 +4,16 @@ import ImageIO
 
 @MainActor
 final class ScreenshotHistoryController: ObservableObject {
+    typealias ThumbnailTransport = (URLRequest) async throws -> (Data, URLResponse)
     @Published private(set) var files: [DriveFile] = []
     @Published private(set) var isLoading = false
     @Published private(set) var message: String?
     @Published private(set) var thumbnails: [String: NSImage] = [:]
     @Published private(set) var nextPage: String?
     @Published private(set) var actionID: String?
+    private(set) var needsRefresh = false
     private let thumbnailSession = URLSession(configuration: .ephemeral)
+    private let thumbnailTransport: ThumbnailTransport?
     private let drive: DriveClient
     private let accountID: () -> String?
     private var generation = UUID()
@@ -21,8 +24,13 @@ final class ScreenshotHistoryController: ObservableObject {
     private var thumbnailQueue: [String] = []
     private var cacheOrder: [String] = []
 
-    init(drive: DriveClient, accountID: @escaping () -> String?) {
-        self.drive = drive; self.accountID = accountID
+    init(drive: DriveClient, accountID: @escaping () -> String?,
+         thumbnailTransport: ThumbnailTransport? = nil) {
+        self.drive = drive; self.accountID = accountID; self.thumbnailTransport = thumbnailTransport
+    }
+
+    func markNeedsRefresh() {
+        needsRefresh = true
     }
 
     func accountChanged() {
@@ -30,6 +38,7 @@ final class ScreenshotHistoryController: ObservableObject {
         thumbnailTasks.values.forEach { $0.cancel() }; thumbnailTasks.removeAll()
         thumbnailQueue.removeAll(); thumbnailFailures.removeAll(); cacheOrder.removeAll()
         files = []; thumbnails = [:]; nextPage = nil; message = nil; isLoading = false; actionID = nil
+        needsRefresh = false
     }
 
     func refresh() {
@@ -85,6 +94,12 @@ final class ScreenshotHistoryController: ObservableObject {
         thumbnailQueue.append(id); pumpThumbnails()
     }
 
+    private func fetchThumbnailData(from url: URL) async throws -> (Data, URLResponse) {
+        var request = URLRequest(url: url); request.timeoutInterval = 20
+        if let thumbnailTransport { return try await thumbnailTransport(request) }
+        return try await thumbnailSession.data(for: request)
+    }
+
     private func pumpThumbnails() {
         while thumbnailTasks.count < 4, !thumbnailQueue.isEmpty {
             let id = thumbnailQueue.removeFirst()
@@ -96,24 +111,48 @@ final class ScreenshotHistoryController: ObservableObject {
                     if self.generation == run { self.thumbnailTasks[id] = nil; self.pumpThumbnails() }
                 }
                 do {
-                    // Refresh metadata so an hours-old thumbnail URL is never treated as durable.
-                    let fresh = try await self.drive.file(file.id, account: account)
-                    guard self.generation == run, self.accountID() == account, !Task.isCancelled else { return }
-                    guard let link = fresh?.thumbnailLink, let url = URL(string: link), Self.validThumbnailURL(url) else {
-                        self.thumbnailFailures.insert(id); return
-                    }
                     // Public screenshots need no bearer token on Google's thumbnail host.
                     // Private/failed-sharing items intentionally use a placeholder.
-                    guard fresh?.isPublic == true else { self.thumbnailFailures.insert(id); return }
-                    var request = URLRequest(url: url); request.timeoutInterval = 20
-                    let (data, response) = try await self.thumbnailSession.data(for: request)
+                    guard file.isPublic else { self.thumbnailFailures.insert(id); return }
+
+                    var imageData: Data?
+                    // Use the thumbnailLink already returned by history() first to avoid N+1 metadata calls;
+                    // refresh metadata only if missing or if the thumbnail URL has expired.
+                    if let link = file.thumbnailLink, let url = URL(string: link), Self.validThumbnailURL(url) {
+                        if let (data, response) = try? await self.fetchThumbnailData(from: url),
+                           (response as? HTTPURLResponse)?.statusCode == 200,
+                           data.count <= 8_000_000 {
+                            imageData = data
+                        }
+                    }
                     guard self.generation == run, self.accountID() == account, !Task.isCancelled else { return }
-                    guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 8_000_000,
-                          let source = CGImageSourceCreateWithData(data as CFData, nil),
-                          let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0,
-                              [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                               kCGImageSourceCreateThumbnailWithTransform: true,
-                               kCGImageSourceThumbnailMaxPixelSize: 512] as CFDictionary) else {
+
+                    if imageData == nil {
+                        let fresh = try await self.drive.file(file.id, account: account)
+                        guard self.generation == run, self.accountID() == account, !Task.isCancelled else { return }
+                        guard fresh?.isPublic == true,
+                              let link = fresh?.thumbnailLink, let url = URL(string: link),
+                              Self.validThumbnailURL(url) else {
+                            self.thumbnailFailures.insert(id); return
+                        }
+                        let (data, response) = try await self.fetchThumbnailData(from: url)
+                        guard self.generation == run, self.accountID() == account, !Task.isCancelled else { return }
+                        guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 8_000_000 else {
+                            self.thumbnailFailures.insert(id); return
+                        }
+                        imageData = data
+                    }
+
+                    guard let data = imageData else { self.thumbnailFailures.insert(id); return }
+                    let decoded = await Task.detached(priority: .utility) { () -> CGImage? in
+                        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+                        return CGImageSourceCreateThumbnailAtIndex(source, 0,
+                            [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                             kCGImageSourceCreateThumbnailWithTransform: true,
+                             kCGImageSourceThumbnailMaxPixelSize: 512] as CFDictionary)
+                    }.value
+                    guard self.generation == run, self.accountID() == account, !Task.isCancelled else { return }
+                    guard let thumbnail = decoded else {
                         self.thumbnailFailures.insert(id); return
                     }
                     self.thumbnails[id] = NSImage(cgImage: thumbnail, size: .zero); self.cacheOrder.append(id)

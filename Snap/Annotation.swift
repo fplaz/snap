@@ -9,16 +9,23 @@ enum AnnotationTool: String, CaseIterable, Codable {
 enum AnnotationColor: String, CaseIterable, Codable {
     case red, yellow, green, blue, white, black
 
+    private static let redColor = NSColor(srgbRed: 0.95, green: 0.16, blue: 0.2, alpha: 1)
+    private static let yellowColor = NSColor(srgbRed: 1, green: 0.82, blue: 0.1, alpha: 1)
+    private static let greenColor = NSColor(srgbRed: 0.1, green: 0.8, blue: 0.35, alpha: 1)
+    private static let blueColor = NSColor(srgbRed: 0.1, green: 0.5, blue: 1, alpha: 1)
+
     var nsColor: NSColor {
         switch self {
-        case .red: return NSColor(srgbRed: 0.95, green: 0.16, blue: 0.2, alpha: 1)
-        case .yellow: return NSColor(srgbRed: 1, green: 0.82, blue: 0.1, alpha: 1)
-        case .green: return NSColor(srgbRed: 0.1, green: 0.8, blue: 0.35, alpha: 1)
-        case .blue: return NSColor(srgbRed: 0.1, green: 0.5, blue: 1, alpha: 1)
+        case .red: return Self.redColor
+        case .yellow: return Self.yellowColor
+        case .green: return Self.greenColor
+        case .blue: return Self.blueColor
         case .white: return .white
         case .black: return .black
         }
     }
+
+    var cgColor: CGColor { nsColor.cgColor }
 }
 
 struct AnnotationStyle: Equatable, Codable {
@@ -58,10 +65,15 @@ struct Annotation: Equatable, Identifiable {
                           width: style.stampDiameter, height: style.stampDiameter)
         }
         guard let first = points.first else { return .zero }
-        let xs = points.map(\.x), ys = points.map(\.y)
-        return CGRect(x: xs.min() ?? first.x, y: ys.min() ?? first.y,
-                      width: (xs.max() ?? first.x) - (xs.min() ?? first.x),
-                      height: (ys.max() ?? first.y) - (ys.min() ?? first.y))
+        var minX = first.x, maxX = first.x
+        var minY = first.y, maxY = first.y
+        for point in points.dropFirst() {
+            if point.x < minX { minX = point.x }
+            if point.x > maxX { maxX = point.x }
+            if point.y < minY { minY = point.y }
+            if point.y > maxY { maxY = point.y }
+        }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
     var isEmpty: Bool {
