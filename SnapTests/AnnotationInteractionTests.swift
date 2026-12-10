@@ -134,6 +134,62 @@ final class AnnotationInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testDimmedOverlayHasNoSeamsAtFractionalSelectionEdges() async throws {
+        let width = 400
+        let height = 300
+        let source = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        source.setFillColor(NSColor.white.cgColor)
+        source.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let image = try XCTUnwrap(source.makeImage())
+        let view = CaptureOverlayView(snapshot: DisplaySnapshot(displayID: 1,
+            frame: CGRect(x: 0, y: 0, width: width, height: height), image: image), document: AnnotationDocument())
+        let overlay = CaptureOverlayPanel(frame: view.frame)
+        defer { overlay.close() }
+        overlay.contentView = view
+        view.onBeginSelection = { true }
+        view.mouseDown(with: mouse(.leftMouseDown, x: 100.37, y: 80.37))
+        view.mouseUp(with: mouse(.leftMouseUp, x: 220.63, y: 180.63))
+        view.layoutSubtreeIfNeeded()
+        view.displayIfNeeded()
+        let rootLayer = try XCTUnwrap(view.layer)
+
+        for scale in [CGFloat(1.0), CGFloat(1.5), CGFloat(2.0)] {
+            let pixelWidth = Int(CGFloat(width) * scale)
+            let pixelHeight = Int(CGFloat(height) * scale)
+            let output = try XCTUnwrap(CGContext(data: nil, width: pixelWidth, height: pixelHeight,
+                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            output.scaleBy(x: scale, y: scale)
+            rootLayer.render(in: output)
+            let rendered = NSBitmapImageRep(cgImage: try XCTUnwrap(output.makeImage()))
+            let expectedDim = try XCTUnwrap(rendered.colorAt(x: Int(20 * scale), y: Int(20 * scale))?.usingColorSpace(.deviceRGB)).redComponent
+            XCTAssertEqual(expectedDim, 0.52, accuracy: 0.02, "Dimmed area should apply 0.48 black alpha at \(scale)x")
+            // Check full vertical strips on both sides of the selection (crossing minY, maxY, and overlapping corners).
+            for xPoint in [CGFloat(20), CGFloat(380)] {
+                let px = Int(xPoint * scale)
+                for py in 0..<pixelHeight {
+                    let sample = try XCTUnwrap(rendered.colorAt(x: px, y: py)?.usingColorSpace(.deviceRGB)).redComponent
+                    XCTAssertEqual(sample, expectedDim, accuracy: 0.005,
+                        "Dimmed vertical strip at x=\(xPoint) scale=\(scale)x had a seam at py=\(py)")
+                }
+            }
+            // Check full horizontal strips above and below the selection (crossing minX, maxX, and overlapping corners).
+            for yPoint in [CGFloat(20), CGFloat(280)] {
+                let py = pixelHeight - 1 - Int(yPoint * scale)
+                for px in 0..<pixelWidth {
+                    let sample = try XCTUnwrap(rendered.colorAt(x: px, y: py)?.usingColorSpace(.deviceRGB)).redComponent
+                    XCTAssertEqual(sample, expectedDim, accuracy: 0.005,
+                        "Dimmed horizontal strip at y=\(yPoint) scale=\(scale)x had a seam at px=\(px)")
+                }
+            }
+            let inside = try XCTUnwrap(rendered.colorAt(x: Int(160 * scale), y: pixelHeight - 1 - Int(130 * scale))?.usingColorSpace(.deviceRGB)).redComponent
+            XCTAssertGreaterThan(inside, 0.99, "Selected region must remain undimmed at \(scale)x")
+        }
+    }
+
+    @MainActor
     func testPopOutPreservesCoordinatesHistoryAndEditingAtCropEdges() async throws {
         let (overlay, view, document) = try fixture()
         defer { overlay.close() }

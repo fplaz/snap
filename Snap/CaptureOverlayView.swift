@@ -18,9 +18,10 @@ private final class OverlayCanvasView: NSView {
 @MainActor
 final class CaptureOverlayView: NSView, NSTextViewDelegate {
     private static let noLayerActions: [String: CAAction] = [
-        "bounds": NSNull(), "position": NSNull(), "frame": NSNull(), "hidden": NSNull(), "contentsRect": NSNull()
+        "bounds": NSNull(), "position": NSNull(), "frame": NSNull(), "hidden": NSNull(), "contentsRect": NSNull(), "opacity": NSNull()
     ]
-    private static let dimColor = NSColor.black.withAlphaComponent(0.48).cgColor
+    private static let dimOpacity: Float = 0.48
+    private static let dimFillColor = NSColor.black.cgColor
     private static let promptAttributes: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 14, weight: .medium),
         .foregroundColor: NSColor.white
@@ -31,9 +32,17 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     private let snapshot: DisplaySnapshot
     private lazy var screenshot = NSImage(cgImage: snapshot.image, size: snapshot.logicalSize)
     private let blurredRegions = NSCache<NSNumber, BlurredRegionBox>()
+    private let dimContainer: CALayer = {
+        let layer = CALayer()
+        layer.opacity = CaptureOverlayView.dimOpacity
+        layer.allowsGroupOpacity = true
+        layer.actions = CaptureOverlayView.noLayerActions
+        return layer
+    }()
     private let dimLayers: [CALayer] = (0..<4).map { _ in
         let layer = CALayer()
-        layer.backgroundColor = CaptureOverlayView.dimColor
+        layer.backgroundColor = CaptureOverlayView.dimFillColor
+        layer.isOpaque = true
         layer.actions = CaptureOverlayView.noLayerActions
         return layer
     }
@@ -119,6 +128,8 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         overlayCanvas.frame = bounds
         overlayCanvas.owner = self
         addSubview(overlayCanvas)
+        dimContainer.frame = CGRect(origin: .zero, size: snapshot.logicalSize)
+        for dim in dimLayers { dimContainer.addSublayer(dim) }
         updateBackdropLayer()
         updateDimLayers()
     }
@@ -151,8 +162,9 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             layer.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
             layer.masksToBounds = false
         }
-        for dim in dimLayers where dim.superlayer == nil {
-            layer.insertSublayer(dim, at: 0)
+        dimContainer.contentsScale = layer.contentsScale
+        if dimContainer.superlayer == nil {
+            layer.insertSublayer(dimContainer, at: 0)
         }
         CATransaction.commit()
     }
@@ -161,21 +173,25 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if isInEditor {
-            for dim in dimLayers { dim.isHidden = true }
+            dimContainer.isHidden = true
         } else if let selection, selection.width > 0, selection.height > 0 {
+            dimContainer.isHidden = false
             let w = snapshot.logicalSize.width
             let h = snapshot.logicalSize.height
+            // Overlap four full-span opaque bands inside one group-opacity container so
+            // subpixel selection edges never leave anti-aliasing seams across the dimmed area.
             let rects = [
                 CGRect(x: 0, y: selection.maxY, width: w, height: max(0, h - selection.maxY)),
                 CGRect(x: 0, y: 0, width: w, height: max(0, selection.minY)),
-                CGRect(x: 0, y: selection.minY, width: max(0, selection.minX), height: selection.height),
-                CGRect(x: selection.maxX, y: selection.minY, width: max(0, w - selection.maxX), height: selection.height)
+                CGRect(x: 0, y: 0, width: max(0, selection.minX), height: h),
+                CGRect(x: selection.maxX, y: 0, width: max(0, w - selection.maxX), height: h)
             ]
             for (dim, rect) in zip(dimLayers, rects) {
                 dim.isHidden = rect.width <= 0 || rect.height <= 0
                 if !dim.isHidden { dim.frame = rect }
             }
         } else {
+            dimContainer.isHidden = false
             dimLayers[0].frame = CGRect(origin: .zero, size: snapshot.logicalSize)
             dimLayers[0].isHidden = false
             for dim in dimLayers.dropFirst() { dim.isHidden = true }
